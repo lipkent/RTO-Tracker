@@ -46,6 +46,10 @@ DEFAULTS = {
     "datadog_site": "datadoghq.com",
     "datadog_tags": ["office:ams"],
     "datadog_dashboard_id": "",
+    # Additional orgs to push the same metrics to, e.g.
+    # [{"name": "org2", "site": "datadoghq.com", "dashboard_id": "abc-def-ghi"}]
+    # Their keys live in Keychain under "<account>:<name>" (see get_org_key).
+    "datadog_extra_orgs": [],
     "google_calendar_id": "primary",
     "calendar_lookback_days": 7,
     "absence_keywords": [
@@ -156,6 +160,95 @@ def set_app_key(app_key: str):
     _invalidate_config_cache()
     log.info("Datadog App key stored securely in macOS Keychain")
 
+
+def _org_account(base: str, org_name: str) -> str:
+    return f"{base}:{org_name}"
+
+
+def get_org_key(org_name: str, kind: str) -> str:
+    """Read an extra org's key from Keychain. kind is "api" or "app"."""
+    base = _KEYCHAIN_ACCOUNT if kind == "api" else _KEYCHAIN_ACCOUNT_APP
+    result = subprocess.run(
+        [
+            "security", "find-generic-password",
+            "-a", _org_account(base, org_name),
+            "-s", _KEYCHAIN_SERVICE,
+            "-w",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return result.stdout.strip()
+    log.debug("Datadog %s key for org %s not found in Keychain", kind, org_name)
+    return ""
+
+
+def set_org_key(org_name: str, kind: str, key: str):
+    """Store an extra org's key in Keychain (creates or updates)."""
+    base = _KEYCHAIN_ACCOUNT if kind == "api" else _KEYCHAIN_ACCOUNT_APP
+    result = subprocess.run(
+        [
+            "security", "add-generic-password",
+            "-a", _org_account(base, org_name),
+            "-s", _KEYCHAIN_SERVICE,
+            "-w", key,
+            "-U",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Failed to store {kind} key for org {org_name} in Keychain: {result.stderr.strip()}"
+        )
+    log.info("Datadog %s key for org %s stored securely in macOS Keychain", kind, org_name)
+
+
+def get_user_tag_value(cfg: dict) -> str:
+    """Value for the user: tag on every metric.
+
+    Uses user_username from config (set during `setup`), falling back to the
+    macOS login name so installs that never re-ran setup still get a per-user
+    tag. Lowercased with spaces replaced, since Datadog tag values are.
+    """
+    import getpass
+
+    name = (cfg.get("user_username") or getpass.getuser() or "").strip()
+    return name.lower().replace(" ", "_")
+
+
+def get_datadog_targets(cfg: dict, with_app_key: bool = False) -> list[dict]:
+    """Every org metrics should go to: the primary org first, then datadog_extra_orgs.
+
+    Each target is {"name", "site", "api_key", "dashboard_id"} (+ "app_key" when
+    with_app_key). Orgs without an API key are left out. App keys are only read
+    on request since only the dashboard filter update needs them.
+    """
+    targets = []
+    primary = {
+        "name": "primary",
+        "site": cfg.get("datadog_site", "datadoghq.com"),
+        "api_key": cfg.get("datadog_api_key", ""),
+        "dashboard_id": cfg.get("datadog_dashboard_id", ""),
+    }
+    if with_app_key:
+        primary["app_key"] = get_app_key()
+    targets.append(primary)
+
+    for org in cfg.get("datadog_extra_orgs", []):
+        name = org["name"]
+        target = {
+            "name": name,
+            "site": org.get("site", "datadoghq.com"),
+            "api_key": get_org_key(name, "api"),
+            "dashboard_id": org.get("dashboard_id", ""),
+        }
+        if with_app_key:
+            target["app_key"] = get_org_key(name, "app")
+        targets.append(target)
+
+    return [t for t in targets if t["api_key"]]
 
 
 def ensure_dirs():

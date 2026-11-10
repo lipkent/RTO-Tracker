@@ -104,6 +104,13 @@ def setup():
     )
     cfg["datadog_tags"] = [t.strip() for t in tags_input.split(",") if t.strip()]
 
+    # Per-user tag — keeps each person's series apart in shared orgs
+    from rto_tracker.config import get_user_tag_value
+    cfg["user_username"] = click.prompt(
+        "Your username (sent as the user: tag, e.g. first.last)",
+        default=get_user_tag_value(cfg),
+    ).strip()
+
     # Datadog Dashboard ID (from dashboard URL: /dashboard/<id>)
     cfg["datadog_dashboard_id"] = click.prompt(
         "Datadog Dashboard ID (from dashboard URL, leave blank to skip)",
@@ -282,6 +289,87 @@ def config_set(key, value):
     """Set a config key to value."""
     set_value(key, value)
     click.echo(f"Set {key} = {value}")
+
+
+# ── Extra Datadog orgs ───────────────────────────────────────────────────────
+
+@cli.group()
+def org():
+    """Push metrics to additional Datadog orgs."""
+
+
+@org.command("add")
+@click.argument("name")
+def org_add(name):
+    """Add (or update) an extra org.  Keys are stored in macOS Keychain.
+
+    Example:  rto org add org2
+    """
+    from rto_tracker.config import get_org_key, set_org_key
+
+    if name == "primary":
+        click.echo("'primary' is reserved for the main org — use `setup` for it.", err=True)
+        sys.exit(1)
+
+    cfg = load_config()
+    orgs = [o for o in cfg.get("datadog_extra_orgs", []) if o["name"] != name]
+    existing = next((o for o in cfg.get("datadog_extra_orgs", []) if o["name"] == name), {})
+
+    site = click.prompt("Datadog site", default=existing.get("site", "datadoghq.com"))
+
+    for kind, label in (("api", "API key"), ("app", "App key (dashboards_read + dashboards_write)")):
+        has_key = bool(get_org_key(name, kind))
+        new_key = click.prompt(
+            f"{label} (leave blank to keep existing)" if has_key else f"{label} (leave blank to skip)",
+            default="********" if has_key else "",
+            hide_input=True,
+            show_default=False,
+        )
+        if new_key and new_key != "********":
+            set_org_key(name, kind, new_key)
+            click.echo(f"✓ {label.split(' (')[0]} stored securely in macOS Keychain")
+
+    dashboard_id = click.prompt(
+        "Dashboard ID in this org (leave blank to skip)",
+        default=existing.get("dashboard_id", ""),
+    )
+
+    orgs.append({"name": name, "site": site, "dashboard_id": dashboard_id})
+    cfg["datadog_extra_orgs"] = orgs
+    save_config(cfg)
+    click.echo(f"✓ Org '{name}' saved — metrics will now be pushed to it too")
+
+
+@org.command("list")
+def org_list():
+    """Show the orgs metrics are pushed to."""
+    from rto_tracker.config import get_datadog_targets
+
+    cfg = load_config()
+    active = {t["name"] for t in get_datadog_targets(cfg)}
+    rows = [{"name": "primary", "site": cfg.get("datadog_site"),
+             "dashboard_id": cfg.get("datadog_dashboard_id", "")}]
+    rows += cfg.get("datadog_extra_orgs", [])
+    for r in rows:
+        mark = "✓" if r["name"] in active else "✗ no API key"
+        click.echo(f"  {r['name']:10s} {r.get('site', ''):18s} dashboard={r.get('dashboard_id') or '-':14s} {mark}")
+
+
+# ── Backfill ─────────────────────────────────────────────────────────────────
+
+@cli.command()
+@click.option("--from", "from_month", required=True, help="First month to push, as YYYY-MM")
+@click.option("--org", "only_org", default=None, help="Only push to this org (default: all orgs)")
+def backfill(from_month, only_org):
+    """Re-push metrics for every month from --from up to now.
+
+    Example:  rto backfill --from 2026-03 --org org2
+    """
+    from rto_tracker.datadog_client import backfill_months
+
+    year, mon = (int(p) for p in from_month.split("-"))
+    pushed = backfill_months(year, mon, only_org=only_org)
+    click.echo(f"Pushed {len(pushed)} month(s) to {only_org or 'all orgs'}: {', '.join(pushed)}")
 
 
 # ── Report ───────────────────────────────────────────────────────────────────
