@@ -1,126 +1,147 @@
-# venv Auto-Healing Implementation
+# venv Auto-Healing & Boot Resilience
 
 ## Problem
-When Homebrew upgrades Python (e.g., 3.14.8 → 3.15.0), the venv becomes incompatible because:
-- Old venv symlinks to old Python version
-- Site-packages are compiled for old version
-- Script breaks until venv is manually recreated
 
-Users with sleep-mode laptops could go days without noticing the break.
+Two related failure modes hit this project in practice:
 
-## Solution: Two-Layer Monitoring
+1. **Python upgrades break the venv.** When Homebrew upgrades Python (e.g.
+   3.14.8 → 3.15.0), an existing venv can become incompatible — it was built
+   against the old interpreter's site-packages layout.
 
-### Layer 1: Startup Check
-- **When**: Every time RTO process starts (boot, manual restart, crash recovery)
-- **How**: Wrapper script invokes venv Python → implicit check
-- **Result**: Catches Python upgrades at next process start
+2. **The real incident (2026-11-10): wrong Python used to rebuild the venv.**
+   An OS update + laptop restart triggered this exact failure:
+   - `launchctl` runs LaunchAgents with a **minimal environment PATH**
+     (`/usr/bin:/bin:/usr/sbin:/sbin`) — it does **not** include
+     `/opt/homebrew/bin`, regardless of what's in your interactive shell's
+     `~/.zshrc`.
+   - The old health-check script rebuilt the venv using
+     `subprocess.run(["/usr/bin/env", "python3", "-m", "venv", ...])`.
+     Under launchd's PATH, `python3` resolves to
+     **`/Library/Developer/CommandLineTools/usr/bin/python3` (version 3.9.6)**
+     — not Homebrew's Python 3.15 — because `/usr/bin/env` only ever follows
+     `$PATH`.
+   - This created a venv whose `bin/python3` symlinks straight to
+     CommandLineTools' Python. That binary hits `PermissionError: Operation
+     not permitted` reading `pyvenv.cfg` under a headless launchd context
+     (no Full Disk Access grant for that binary), so the main tracker process
+     crashed on every restart attempt — a silent crash loop with no useful
+     error in `rto_tracker.log` itself (only in `launchd_stderr.log`).
 
-### Layer 2: Periodic Health Check  
-- **When**: Every 6 hours, regardless of sleep/wake state
-- **How**: Separate LaunchAgent runs `venv_health_check.py`
-- **Result**: Catches Python upgrades within 6 hours of occurrence
+With sleep-mode laptops, #1 alone could go unnoticed for days. #2 is worse:
+it surfaces **immediately** on any reboot/restart following an OS update,
+exactly when you'd expect LaunchAgents to "just work."
 
-## Implementation Details
+## Solution: Boot-Time + Periodic Auto-Recovery
 
-### Files Created
+### Layer 1: Run at every boot/login
+`com.datadog.rto-tracker-healthcheck.plist` sets `RunAtLoad: true`, so the
+health check runs immediately whenever the Mac boots or the user logs in —
+not just on its 6-hour timer. This is what specifically protects against
+"OS update + restart" breaking things silently.
 
-#### 1. `venv_health_check.py`
-Location: `/Users/lip-kent.ng/Documents/Datadog Projects/RTO-Tracker/venv_health_check.py`
+### Layer 2: Periodic check every 6 hours
+`StartInterval: 21600` — catches a Python upgrade that happens while the
+Mac is awake and running, even through sleep/wake cycles, without needing a
+reboot to trigger a check.
 
-Functionality:
-- Compares system Python version vs venv Python version
-- If mismatch detected:
-  - Removes old venv
-  - Creates new venv with current Python
-  - Reinstalls all requirements
-  - Logs all steps to `~/.rto_tracker/venv_health_check.log`
-- If versions match: Logs "healthy" and exits
+### The critical fix: never resolve `python3` through PATH
+`venv_health_check.py` always uses an **absolute path** to a stable Homebrew
+symlink (`/opt/homebrew/bin/python3`, which Homebrew repoints on every
+`brew upgrade python@X` but never deletes) for both:
+- checking the "true" system Python version, and
+- rebuilding the venv (`stable_python -m venv ...`)
 
-Log output: `~/.rto_tracker/venv_health_check.log`
+It never uses `/usr/bin/env python3` or a bare `python3` — eliminating the
+exact failure mode above regardless of what environment launchd provides.
 
-#### 2. LaunchAgent for Health Check
-Location: `~/Library/LaunchAgents/com.datadog.rto-tracker-healthcheck.plist`
+### Self-healing is also environment-independent
+The health check script relies on **only the standard library**
+(`subprocess`, `pathlib`, `datetime`) — no third-party imports — so it can
+never be broken by the very venv corruption it's meant to fix. It is also
+invoked directly via its absolute Homebrew path in the LaunchAgent
+(`ProgramArguments`), with no `/bin/bash -c` wrapper — removing another
+variable that was previously observed to intermittently hit
+"Operation not permitted" under launchd (likely a TCC check tied to the
+specific binary identity of `/bin/bash` itself in that headless context).
 
-Configuration:
-- **Label**: `com.datadog.rto-tracker-healthcheck`
-- **Interval**: 21,600 seconds (6 hours)
-- **Runs**: Every 6 hours automatically, even in sleep mode
-- **Output**: 
-  - stdout: `~/.rto_tracker/healthcheck_stdout.log`
-  - stderr: `~/.rto_tracker/healthcheck_stderr.log`
+### Immediate restart after fixing
+After rebuilding, the script runs
+`launchctl kickstart -k gui/<uid>/com.datadog.rto-tracker` so the fix takes
+effect immediately instead of waiting for launchd's next automatic retry.
+If the main job was already crash-looping, launchd may throttle/backoff and
+the `kickstart` call can time out — this is logged but not treated as an
+error, because launchd's own `KeepAlive: true` will bring the job back up on
+its own shortly afterward (observed recovery time: ~15–30 seconds).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `venv_health_check.py` | Detects venv/Python mismatch, rebuilds venv, restarts main job |
+| `com.datadog.rto-tracker-healthcheck.plist` | Runs the check at boot (`RunAtLoad`) + every 6h (`StartInterval`) |
+| `com.datadog.rto-tracker.plist` | Main tracker job — invokes `.venv/bin/python3 main.py start` directly |
 
 ## How It Works
 
 ```
-Timeline of Python Upgrade Recovery:
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-User upgrades Python (e.g., via brew upgrade)
+OS update installs + laptop restarts
   ↓
-Within 6 hours → Health check runs
-  ├─ Detects version mismatch
-  ├─ Rebuilds venv (~10 seconds)
-  └─ Logs "rebuild complete"
+Login → BOTH LaunchAgents fire via RunAtLoad
+  ├─ com.datadog.rto-tracker        → tries to start, may crash if venv is stale/broken
+  └─ com.datadog.rto-tracker-healthcheck → runs immediately (RunAtLoad)
+       ├─ Checks real Python version via /opt/homebrew/bin/python3 (absolute path, PATH-independent)
+       ├─ Checks venv's python3 version + whether it can import click/google.auth/objc
+       ├─ If broken: rm -rf .venv, rebuild with the SAME absolute Homebrew path, reinstall deps
+       └─ launchctl kickstart -k the main job (or let KeepAlive retry pick it up within ~30s)
   ↓
-Next RTO process start (manual or crash recovery)
-  └─ Uses freshly rebuilt venv ✅
-  
-OR
-
-At next system boot
-  ├─ LaunchAgent loads RTO process
-  ├─ Startup wrapper runs
-  └─ Uses freshly rebuilt venv ✅
+Main tracker comes up on the freshly rebuilt, correct-Python venv ✅
 ```
+
+This closes the gap for **both** failure modes: a plain Python version bump
+(caught within 6 hours) and the more acute "wrong interpreter used to build
+the venv at all" failure that a reboot can trigger on the spot.
 
 ## Testing & Verification
 
-### Verify Health Check Works
 ```bash
-# Run manually to test
-/Users/lip-kent.ng/Documents/Datadog\ Projects/RTO-Tracker/.venv/bin/python3 \
-  /Users/lip-kent.ng/Documents/Datadog\ Projects/RTO-Tracker/venv_health_check.py
-
-# Check results
-cat ~/.rto_tracker/venv_health_check.log | tail -20
-```
-
-### Verify LaunchAgent Is Loaded
-```bash
-launchctl list | grep healthcheck
-# Should show: "-   0   com.datadog.rto-tracker-healthcheck"
-```
-
-### Monitor Health Checks
-```bash
-# Watch for health check runs
+# Watch health checks
 tail -f ~/.rto_tracker/venv_health_check.log
+
+# Verify both LaunchAgents are loaded (exit code 0 = healthy, blank = not loaded)
+launchctl list | grep rto-tracker
+
+# Force an immediate health check (e.g. after a suspected OS update)
+launchctl kickstart -k gui/$(id -u)/com.datadog.rto-tracker-healthcheck
 ```
+
+This exact recovery path was verified end-to-end by reproducing the real
+November 10 failure: forcing the venv's `bin/python3` symlink to point at
+CommandLineTools' Python 3.9.6 (matching the actual corrupted `pyvenv.cfg`
+found that morning), confirming the main process crashed with the same
+`PermissionError: Operation not permitted` reading `pyvenv.cfg`, then
+confirming the health check detected it (`venv=3.9.6` vs `system=3.15.0`),
+rebuilt the venv using the absolute Homebrew path, and the main tracker came
+back up automatically.
 
 ## Recovery Behavior
 
 | Event | Behavior |
 |-------|----------|
-| Python upgrades | Health check detects within 6 hours, rebuilds silently |
-| venv broken | Next process restart uses fresh venv |
-| Process crashed | LaunchAgent auto-restarts with healthy venv |
-| Mac sleeps | Health check still runs on schedule |
-| Manual restart | Process uses current healthy venv |
+| Python upgraded via Homebrew | Health check catches it within 6 hours, rebuilds silently |
+| OS update + reboot corrupts venv | Health check catches it immediately at next login (`RunAtLoad`) |
+| Main process crash-looping | `launchctl kickstart` attempted; falls back to launchd's own `KeepAlive` retry (~15-30s) |
+| Mac sleeps for days | Health check still fires on wake per its schedule |
+| Health check script itself | Pure stdlib + absolute paths — cannot be broken by the venv corruption it fixes |
 
 ## Maintenance
 
-- **No manual intervention needed** — fully automated
-- **Logs all actions** — check `venv_health_check.log` to verify it's working
-- **Safe** — only rebuilds if version mismatch detected
-- **Fast** — rebuild takes ~8-10 seconds
+- No manual intervention needed — fully automated at boot and every 6 hours
+- All actions logged to `~/.rto_tracker/venv_health_check.log`
+- Rebuild takes ~5-10 seconds
 
-## Future: If Python Pinning Needed
+## Future: If Python Pinning Is Wanted
 
-If you want to prevent Python upgrades entirely:
-```bash
-# Pin Python version with pyenv (optional)
-echo "3.15.0" > /Users/lip-kent.ng/Documents/Datadog\ Projects/RTO-Tracker/.python-version
-# Install pyenv: brew install pyenv
-```
-
-This prevents Homebrew upgrades from affecting your project, but the auto-heal works regardless.
+To prevent Homebrew upgrades from touching this project's Python at all,
+consider `pyenv` with a `.python-version` file pinning an exact version.
+Not required — the auto-heal above handles upgrades regardless — but it
+would reduce how often a rebuild is needed in the first place.
