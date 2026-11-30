@@ -7,10 +7,11 @@
     <string>com.datadog.rto-tracker-healthcheck</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/bin/bash</string>
-        <string>-c</string>
-        <string>exec "/Users/lip-kent.ng/Documents/Datadog Projects/RTO-Tracker/.venv/bin/python3" "/Users/lip-kent.ng/Documents/Datadog Projects/RTO-Tracker/venv_health_check.py"</string>
+        <string>/opt/homebrew/bin/python3</string>
+        <string>/Users/lip-kent.ng/Documents/Datadog Projects/RTO-Tracker/venv_health_check.py</string>
     </array>
+    <key>RunAtLoad</key>
+    <true/>
     <key>StartInterval</key>
     <integer>21600</integer>
     <key>StandardOutPath</key>

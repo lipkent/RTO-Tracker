@@ -5,7 +5,7 @@ import time
 from datetime import date, timedelta
 
 from .calculations import MonthMetrics, calculate_month, current_month_block_for
-from .config import load_config
+from .config import get_datadog_targets, get_user_tag_value, load_config
 from .state import load_state
 
 log = logging.getLogger(__name__)
@@ -45,22 +45,27 @@ def _build_series(name: str, value: float, tags: list[str]) -> dict:
     }
 
 
-def push_metrics(month_metrics: MonthMetrics | None = None, update_sheet: bool = True):
-    """Push all 14 RTO metrics to Datadog.  Calculates current month if not provided.
+def push_metrics(month_metrics: MonthMetrics | None = None, update_sheet: bool = True,
+                 only_org: str | None = None):
+    """Push all 14 RTO metrics to every configured Datadog org.  Calculates current month if not provided.
 
     update_sheet: pass False when pushing a month block that does not contain
     today (e.g. the previous-month catch-up in push_all_months) — that call's
     wifi_minutes_today would be 0 (today isn't in that block), and update_sheet()
     rebuilds every row for the whole year, so it would clobber today's correct
     WiFi value that the current-month call already wrote.
+
+    only_org: push to just this org name ("primary" or a datadog_extra_orgs name).
     """
     cfg = load_config()
-    api_key = cfg.get("datadog_api_key", "")
-    if not api_key:
-        log.warning("Datadog API key not set — skipping push")
+    targets = get_datadog_targets(cfg)
+    if only_org:
+        targets = [t for t in targets if t["name"] == only_org]
+    if not targets:
+        log.warning("No Datadog API key set%s — skipping push",
+                    f" for org {only_org}" if only_org else "")
         return
 
-    site = cfg.get("datadog_site", "datadoghq.com")
     today = date.today()
 
     if month_metrics is None:
@@ -72,6 +77,10 @@ def push_metrics(month_metrics: MonthMetrics | None = None, update_sheet: bool =
         f"month:{m.year}-{m.month:02d}",
         f"year:{m.year}",
     ]
+    # Per-user tag so dashboards in shared orgs only pick up this person's series
+    user = get_user_tag_value(cfg)
+    if user:
+        base_tags.append(f"user:{user}")
 
     series = [
         _build_series("rto.base_working_days",      m.base_working_days,      base_tags),
@@ -90,11 +99,18 @@ def push_metrics(month_metrics: MonthMetrics | None = None, update_sheet: bool =
         _build_series("rto.wfh_days",               m.wfh_days,               base_tags),
     ]
 
-    try:
-        _send_metrics(series, api_key, site)
-        log.info("Pushed %d RTO metrics (month %d-%02d)", len(series), m.year, m.month)
-    except Exception:
-        log.error("Failed to push metrics — will retry on next scheduled push")
+    # One org failing (bad key, outage) must not stop the others
+    pushed_any = False
+    for t in targets:
+        try:
+            _send_metrics(series, t["api_key"], t["site"])
+            log.info("Pushed %d RTO metrics to org %s (month %d-%02d)",
+                     len(series), t["name"], m.year, m.month)
+            pushed_any = True
+        except Exception:
+            log.error("Failed to push metrics to org %s — will retry on next scheduled push", t["name"])
+
+    if not pushed_any:
         return
 
     # ── Update Google Sheet ───────────────────────────────────────────────────
@@ -125,37 +141,60 @@ def push_all_months():
         push_metrics(calculate_month(prev.year, prev.month, today, state=state), update_sheet=False)
 
 
+def backfill_months(start_year: int, start_month: int, only_org: str | None = None) -> list[str]:
+    """Re-push every month block from start_year-start_month up to the current one.
+
+    Points are stamped "now", which is fine: the dashboards read these with
+    year-to-date widgets filtered by the month: tag, so each month's latest
+    values still land under the right month. Datadog would reject points
+    timestamped more than an hour in the past anyway.
+
+    Returns the list of months pushed (YYYY-MM).
+    """
+    today = date.today()
+    end_year, end_month = current_month_block_for(today)
+    state = load_state()
+
+    pushed = []
+    y, mo = start_year, start_month
+    while (y, mo) <= (end_year, end_month):
+        # update_sheet=False — the Sheet is rebuilt from state by the regular push
+        push_metrics(calculate_month(y, mo, today, state=state),
+                     update_sheet=False, only_org=only_org)
+        pushed.append(f"{y}-{mo:02d}")
+        y, mo = (y + 1, 1) if mo == 12 else (y, mo + 1)
+    return pushed
+
+
 def update_dashboard_month_filter():
     """
-    Update the Datadog dashboard's 'month' template variable default to the
+    Update each org's Datadog dashboard 'month' template variable default to the
     current month block. Uses current_month_block_for() so split-week days
     (e.g. June 29 assigned to July's block) are handled correctly.
 
-    Requires:
+    Requires, per org:
       - Datadog API key (Keychain)
       - Datadog App key (Keychain)
-      - datadog_dashboard_id in config.json
+      - dashboard id (datadog_dashboard_id, or "dashboard_id" in datadog_extra_orgs)
     """
-    import json
-    import urllib.request
-    from .config import get_app_key
-
     cfg = load_config()
-    api_key      = cfg.get("datadog_api_key", "")
-    app_key      = get_app_key()
-    dashboard_id = cfg.get("datadog_dashboard_id", "")
-    site         = cfg.get("datadog_site", "datadoghq.com")
-
-    if not api_key or not app_key:
-        log.warning("Datadog API key or App key not set — skipping dashboard update")
-        return
-    if not dashboard_id:
-        log.warning("datadog_dashboard_id not set — skipping dashboard update")
-        return
-
     today = date.today()
     year, month = current_month_block_for(today)
     month_value = f"{year}-{month:02d}"
+
+    for t in get_datadog_targets(cfg, with_app_key=True):
+        if not t["app_key"]:
+            log.warning("Datadog App key not set for org %s — skipping dashboard update", t["name"])
+            continue
+        if not t["dashboard_id"]:
+            log.warning("No dashboard id set for org %s — skipping dashboard update", t["name"])
+            continue
+        _update_dashboard_month(t["api_key"], t["app_key"], t["site"], t["dashboard_id"], month_value)
+
+
+def _update_dashboard_month(api_key: str, app_key: str, site: str, dashboard_id: str, month_value: str):
+    import json
+    import urllib.request
 
     headers = {
         "Content-Type": "application/json",
@@ -174,10 +213,19 @@ def update_dashboard_month_filter():
         updated = False
         for tv in dashboard.get("template_variables", []):
             if tv.get("name") == "month":
-                if tv.get("default") == month_value:
-                    log.debug("Dashboard month filter already set to %s", month_value)
-                    return
-                tv["default"] = month_value
+                # Newer dashboards store the selection as a "defaults" list,
+                # older ones as a single "default" string
+                if "defaults" in tv:
+                    if tv["defaults"] == [month_value]:
+                        log.debug("Dashboard month filter already set to %s", month_value)
+                        return
+                    tv["defaults"] = [month_value]
+                    tv.pop("default", None)
+                else:
+                    if tv.get("default") == month_value:
+                        log.debug("Dashboard month filter already set to %s", month_value)
+                        return
+                    tv["default"] = month_value
                 updated = True
                 break
 
