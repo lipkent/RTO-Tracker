@@ -106,8 +106,11 @@ def _event_dates(event: dict) -> list[date]:
         s = date.fromisoformat(start["date"])
         e = date.fromisoformat(end["date"]) - timedelta(days=1)  # end is exclusive in all-day events
     else:
-        s = datetime.fromisoformat(start["dateTime"]).date()
-        e = datetime.fromisoformat(end["dateTime"]).date()
+        start_dt = datetime.fromisoformat(start["dateTime"])
+        end_dt = datetime.fromisoformat(end["dateTime"])
+        s = start_dt.date()
+        # A timed event ending exactly at midnight doesn't touch the end date (end is exclusive)
+        e = (end_dt - timedelta(microseconds=1)).date() if end_dt > start_dt else end_dt.date()
 
     days = []
     d = s
