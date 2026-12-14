@@ -63,6 +63,12 @@ def setup():
 
     # WiFi SSID
     cfg["wifi_ssid"] = click.prompt("Office WiFi SSID", default=cfg["wifi_ssid"])
+    extra = click.prompt(
+        "Additional office SSIDs, comma-separated (blank for none)",
+        default=", ".join(cfg.get("wifi_extra_ssids", [])),
+        show_default=bool(cfg.get("wifi_extra_ssids")),
+    )
+    cfg["wifi_extra_ssids"] = [s.strip() for s in extra.split(",") if s.strip()]
 
     # Datadog API key — stored in macOS Keychain, not config.json
     from rto_tracker.config import get_api_key, set_api_key, get_app_key, set_app_key

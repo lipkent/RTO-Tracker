@@ -40,6 +40,9 @@ DEFAULTS = {
     "country": "NL",
     "timezone": "Europe/Amsterdam",
     "wifi_ssid": "wi-fido",
+    # Additional SSIDs that also count as the office network (e.g. a backup
+    # network used during migrations or maintenance)
+    "wifi_extra_ssids": [],
     "wifi_threshold_minutes": 120,
     "rto_target_pct": 0.60,
     # datadog_api_key and datadog_app_key stored in macOS Keychain
@@ -203,6 +206,12 @@ def set_org_key(org_name: str, kind: str, key: str):
             f"Failed to store {kind} key for org {org_name} in Keychain: {result.stderr.strip()}"
         )
     log.info("Datadog %s key for org %s stored securely in macOS Keychain", kind, org_name)
+
+
+def get_office_ssids(cfg: dict) -> list[str]:
+    """Every SSID that counts as the office network: wifi_ssid plus wifi_extra_ssids."""
+    ssids = [cfg.get("wifi_ssid", "")] + list(cfg.get("wifi_extra_ssids", []))
+    return [s.strip() for s in ssids if s and s.strip()]
 
 
 def get_user_tag_value(cfg: dict) -> str:

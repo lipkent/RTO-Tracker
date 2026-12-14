@@ -9,7 +9,7 @@ import logging
 import time
 from datetime import date
 
-from .config import load_config
+from .config import get_office_ssids, load_config
 from .state import add_wifi_seconds, get_day, mark_office, mark_wfh, STATUS_OFFICE
 
 log = logging.getLogger(__name__)
@@ -65,7 +65,7 @@ def tick(push_callback=None) -> bool:
     or when we reach the hourly push boundary.
     """
     cfg = load_config()
-    target_ssid: str = cfg["wifi_ssid"]
+    office_ssids = {s.lower() for s in get_office_ssids(cfg)}
     threshold_seconds: int = cfg["wifi_threshold_minutes"] * 60
     today = date.today()
 
@@ -73,7 +73,7 @@ def tick(push_callback=None) -> bool:
     already_marked = cfg_day.get("marked_office", False)
 
     ssid = _current_ssid()
-    if ssid == target_ssid:
+    if ssid and ssid.strip().lower() in office_ssids:
         total = add_wifi_seconds(today, _TICK_SECONDS)
         log.debug("WiFi tick — SSID: %s, cumulative: %ds", ssid, total)
 
@@ -84,7 +84,7 @@ def tick(push_callback=None) -> bool:
                 push_callback()
             return True
     else:
-        log.debug("WiFi tick — not on %s (saw: %s)", target_ssid, ssid)
+        log.debug("WiFi tick — not on %s (saw: %s)", sorted(office_ssids), ssid)
 
     return False
 
