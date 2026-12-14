@@ -16,6 +16,7 @@ from .wifi import run_monitor, end_of_day_default
 log = logging.getLogger(__name__)
 
 _HOURLY_SYNC_INTERVAL = 3600   # seconds between hourly calendar syncs
+_FILTER_RETRY_INTERVAL = 900   # seconds between retries of a failed dashboard filter update
 
 
 def _push_callback():
@@ -95,6 +96,7 @@ def _scheduler_thread(stop_event: threading.Event):
     backfill_done_today = None
     last_known_block = None   # tracks (year, month) of current block
     last_block_check_day = None   # tracks which day the block was last computed for
+    filter_retry_at = None   # monotonic time to retry a failed dashboard filter update
 
     while not stop_event.is_set():
         now = datetime.now()
@@ -126,14 +128,22 @@ def _scheduler_thread(stop_event: threading.Event):
         # recompute it when *today* has advanced since the last check —
         # avoids calling load_config() (and its Keychain subprocess spawn)
         # every 30 seconds, forever.
-        if today != last_block_check_day:
+        # A failed update (offline at midnight, bad key, …) is retried every
+        # _FILTER_RETRY_INTERVAL instead of waiting for the next restart.
+        filter_retry_due = filter_retry_at is not None and _time.monotonic() >= filter_retry_at
+        if today != last_block_check_day or filter_retry_due:
             try:
                 current_block = current_month_block_for(today)
                 if current_block != last_known_block:
                     log.info("Month block changed to %s-%02d — updating dashboard filter",
                              current_block[0], current_block[1])
-                    update_dashboard_month_filter()
-                    last_known_block = current_block
+                    if update_dashboard_month_filter():
+                        last_known_block = current_block
+                        filter_retry_at = None
+                    else:
+                        filter_retry_at = _time.monotonic() + _FILTER_RETRY_INTERVAL
+                        log.warning("Dashboard filter update failed — retrying in %d min",
+                                    _FILTER_RETRY_INTERVAL // 60)
                 last_block_check_day = today
             except Exception as e:
                 log.error("Dashboard month filter update failed: %s", e)

@@ -166,7 +166,7 @@ def backfill_months(start_year: int, start_month: int, only_org: str | None = No
     return pushed
 
 
-def update_dashboard_month_filter():
+def update_dashboard_month_filter() -> bool:
     """
     Update each org's Datadog dashboard 'month' template variable default to the
     current month block. Uses current_month_block_for() so split-week days
@@ -176,12 +176,17 @@ def update_dashboard_month_filter():
       - Datadog API key (Keychain)
       - Datadog App key (Keychain)
       - dashboard id (datadog_dashboard_id, or "dashboard_id" in datadog_extra_orgs)
+
+    Returns False if any org's update failed (so the caller can retry), True
+    otherwise. Orgs skipped for a missing app key or dashboard id don't count
+    as failures — retrying wouldn't help.
     """
     cfg = load_config()
     today = date.today()
     year, month = current_month_block_for(today)
     month_value = f"{year}-{month:02d}"
 
+    all_ok = True
     for t in get_datadog_targets(cfg, with_app_key=True):
         if not t["app_key"]:
             log.warning("Datadog App key not set for org %s — skipping dashboard update", t["name"])
@@ -189,10 +194,15 @@ def update_dashboard_month_filter():
         if not t["dashboard_id"]:
             log.warning("No dashboard id set for org %s — skipping dashboard update", t["name"])
             continue
-        _update_dashboard_month(t["api_key"], t["app_key"], t["site"], t["dashboard_id"], month_value)
+        if not _update_dashboard_month(t["api_key"], t["app_key"], t["site"], t["dashboard_id"],
+                                       month_value, org_name=t["name"]):
+            all_ok = False
+    return all_ok
 
 
-def _update_dashboard_month(api_key: str, app_key: str, site: str, dashboard_id: str, month_value: str):
+def _update_dashboard_month(api_key: str, app_key: str, site: str, dashboard_id: str,
+                            month_value: str, org_name: str = "") -> bool:
+    """Set the dashboard's month default. Returns True on success or if already set, False on failure."""
     import json
     import urllib.request
 
@@ -218,20 +228,20 @@ def _update_dashboard_month(api_key: str, app_key: str, site: str, dashboard_id:
                 if "defaults" in tv:
                     if tv["defaults"] == [month_value]:
                         log.debug("Dashboard month filter already set to %s", month_value)
-                        return
+                        return True
                     tv["defaults"] = [month_value]
                     tv.pop("default", None)
                 else:
                     if tv.get("default") == month_value:
                         log.debug("Dashboard month filter already set to %s", month_value)
-                        return
+                        return True
                     tv["default"] = month_value
                 updated = True
                 break
 
         if not updated:
             log.warning("Dashboard has no 'month' template variable — skipping update")
-            return
+            return True
 
         # Step 3: PUT updated dashboard back
         req = urllib.request.Request(
@@ -242,9 +252,11 @@ def _update_dashboard_month(api_key: str, app_key: str, site: str, dashboard_id:
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             if resp.status in (200, 202):
-                log.info("Dashboard month filter updated to %s", month_value)
-            else:
-                log.error("Dashboard update failed — HTTP %d", resp.status)
+                log.info("Dashboard month filter updated to %s (org %s)", month_value, org_name or "?")
+                return True
+            log.error("Dashboard update failed for org %s — HTTP %d", org_name or "?", resp.status)
+            return False
 
     except Exception as e:
-        log.error("Failed to update dashboard month filter: %s", e)
+        log.error("Failed to update dashboard month filter for org %s: %s", org_name or "?", e)
+        return False
